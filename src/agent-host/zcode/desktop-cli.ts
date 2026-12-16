@@ -25,6 +25,29 @@ export interface ResolvedZCodeDesktopCli {
   path: string
   env: Record<string, string>
   runner?: string
+  runnerArgs?: string[]
+}
+
+/**
+ * Builds a Node `--import` data URL that falls back to ZCode Desktop's bundled `@napi-rs/keyring`
+ * when standalone `glm/zcode.cjs` fails ESM resolution. Passed via argv rather than `NODE_OPTIONS`
+ * because ZCode Helper disables `NODE_OPTIONS` via Electron fuses, and base64-encoded so paths
+ * with special characters stay safe across POSIX, PowerShell, and cmd quoting.
+ */
+export function zcodeDesktopKeyringImportArg(keyringEntry: string): string {
+  const source = [
+    'import{existsSync}from"node:fs";',
+    'import*as m from"node:module";',
+    'import{pathToFileURL}from"node:url";',
+    `const p=${JSON.stringify(keyringEntry)};`,
+    'if(typeof m.registerHooks==="function"&&existsSync(p)){',
+    'm.registerHooks({resolve(s,c,n){',
+    'if(s!=="@napi-rs/keyring")return n(s,c);',
+    'try{return n(s,c)}catch{return{shortCircuit:true,url:pathToFileURL(p).href}}',
+    '}});',
+    '}',
+  ].join('')
+  return `--import=data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`
 }
 
 const WRAPPER_READ_LIMIT = 8 * 1024
@@ -261,9 +284,28 @@ export async function resolveZCodeDesktopCli(
     )
   }
 
+  const runnerArgs: string[] = []
+  const asarFile = p.join(resourcesDir, 'app.asar')
+  const unpackedKeyring = p.join(
+    resourcesDir,
+    'app',
+    'node_modules',
+    '@napi-rs',
+    'keyring',
+    'index.js',
+  )
+  // Only Electron's patched fs can read inside app.asar; plain Node can only use an unpacked dir.
+  if (electronRunner && (await files.isFile(asarFile))) {
+    const asarKeyring = p.join(asarFile, 'node_modules', '@napi-rs', 'keyring', 'index.js')
+    runnerArgs.push(zcodeDesktopKeyringImportArg(asarKeyring))
+  } else if (await files.isFile(unpackedKeyring)) {
+    runnerArgs.push(zcodeDesktopKeyringImportArg(unpackedKeyring))
+  }
+
   return {
     path: found,
     env: resolvedEnv,
     runner,
+    ...(runnerArgs.length > 0 ? { runnerArgs } : {}),
   }
 }
